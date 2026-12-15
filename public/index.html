@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#f6f5f1">
+    <title>File Organizer</title>
+    <link rel="stylesheet" href="/styles.css">
+  </head>
+  <body>
+    <main class="shell">
+      <header class="topbar">
+        <a class="brand" href="/" aria-label="File Organizer home">
+          <span class="brand-mark" aria-hidden="true"><span></span><span></span><span></span></span>
+          <span>tidy<span class="brand-light">files</span></span>
+        </a>
+        <span class="local-pill"><span class="pulse"></span> Local workspace</span>
+      </header>
+
+      <section class="intro" aria-labelledby="page-title">
+        <div class="eyebrow"><span class="eyebrow-line"></span> YOUR FILES, IN THEIR PLACE</div>
+        <h1 id="page-title">A little more<br><em>room to think.</em></h1>
+        <p class="intro-copy">Point the organizer at a folder. It will gather everything together, then sort the files into useful groups.</p>
+      </section>
+
+      <section class="organize-card" aria-labelledby="organize-heading">
+        <div class="card-head">
+          <div class="card-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/><path d="M3.5 10h17"/></svg></div>
+          <div><h2 id="organize-heading">Choose a folder</h2><p>Moves run locally on this computer.</p></div>
+        </div>
+        <form id="organize-form">
+          <label for="directory">Directory path</label>
+          <div class="input-wrap"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/><path d="M3.5 10h17"/></svg><input id="directory" name="directory" type="text" value="Downloads/" autocomplete="off" spellcheck="false" required></div>
+          <p class="field-hint">Use <code>Downloads/</code> or enter a folder path. Relative paths start from your home folder.</p>
+          <div class="model-row">
+            <div class="model-field"><label for="model">Ollama model</label><input id="model" name="modelId" type="text" value="qwen2.5:3b" placeholder="qwen2.5:3b" autocomplete="off" required></div>
+            <div class="key-state" id="ollama-state"><span class="state-dot"></span><span>Checking Ollama…</span></div>
+          </div>
+          <div class="notice"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5 21 20H3z"/><path d="M12 9v5m0 3h.01"/></svg><p>The Ollama-powered organizer is paused until its preview-first, journaled workflow is ready.</p></div>
+          <p class="organize-disabled-message" id="organize-disabled-message" role="status">Organize is temporarily disabled while the safe preview-and-approval workflow is being built. No files can be changed from this screen.</p>
+          <button class="organize-button organize-disabled-button" type="submit" id="organize-button" disabled aria-describedby="organize-disabled-message"><span>Organize temporarily disabled</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6"/></svg></button>
+        </form>
+      </section>
+
+      <section class="organize-card undo-card" aria-labelledby="undo-heading">
+        <div class="card-head">
+          <div class="card-icon undo-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M9 7 4 12l5 5"/><path d="M4 12h9a6 6 0 0 1 6 6"/></svg></div>
+          <div><h2 id="undo-heading">Undo the flattening</h2><p>Move Unsorted files back into the Downloads root.</p></div>
+        </div>
+        <p class="undo-description">This restores files to the root only; it cannot recreate deleted subfolders. Name conflicts stay in Unsorted. Nothing moves until you review a preview and confirm.</p>
+        <form id="undo-form">
+          <label for="undo-directory">Downloads directory</label>
+          <div class="input-wrap"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/><path d="M3.5 10h17"/></svg><input id="undo-directory" name="directory" type="text" value="Downloads/" autocomplete="off" spellcheck="false" required></div>
+          <button class="organize-button undo-preview-button" type="submit" id="undo-preview-button"><span>Preview undo</span><svg viewBox="0 0 24 24"><path d="M4 12h14m-6-6 6 6-6 6"/></svg></button>
+        </form>
+      </section>
+
+      <section class="activity-panel undo-panel" id="undo-panel" aria-live="polite" hidden>
+        <div class="activity-heading"><div><div class="eyebrow"><span class="eyebrow-line"></span> RECOVERY PLAN</div><h2 id="undo-title">Read-only preview</h2></div><span id="undo-state" class="run-state">Preview</span></div>
+        <p class="status-message" id="undo-status">No files have been moved.</p>
+        <div class="undo-summary" id="undo-summary"></div>
+        <div class="conflict-preview" id="undo-conflicts" hidden></div>
+        <button class="organize-button undo-apply-button" type="button" id="undo-apply-button" disabled><span>Move eligible files</span><svg viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></svg></button>
+      </section>
+
+      <section class="activity-panel" id="activity-panel" aria-live="polite" hidden>
+        <div class="activity-heading"><div><div class="eyebrow"><span class="eyebrow-line"></span> LIVE ACTIVITY</div><h2 id="activity-title">Getting things in order</h2></div><span id="run-state" class="run-state"><span class="spinner"></span> Working</span></div>
+        <p class="status-message" id="status-message">Starting up…</p>
+        <div class="tool-list" id="tool-list" aria-label="Tool calls"></div>
+        <div class="agent-result" id="agent-result" hidden></div>
+      </section>
+
+      <footer><span>Local app · You choose the folder.</span><span>Powered by OpenWorker</span></footer>
+    </main>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

@@ -1,0 +1,382 @@
+const form = document.querySelector('#organize-form');
+const button = document.querySelector('#organize-button');
+const directoryInput = document.querySelector('#directory');
+const modelInput = document.querySelector('#model');
+const ollamaState = document.querySelector('#ollama-state');
+const panel = document.querySelector('#activity-panel');
+const title = document.querySelector('#activity-title');
+const runState = document.querySelector('#run-state');
+const statusMessage = document.querySelector('#status-message');
+const toolList = document.querySelector('#tool-list');
+const resultBox = document.querySelector('#agent-result');
+const items = new Map();
+const undoForm = document.querySelector('#undo-form');
+const undoDirectoryInput = document.querySelector('#undo-directory');
+const undoPreviewButton = document.querySelector('#undo-preview-button');
+const undoPanel = document.querySelector('#undo-panel');
+const undoTitle = document.querySelector('#undo-title');
+const undoState = document.querySelector('#undo-state');
+const undoStatus = document.querySelector('#undo-status');
+const undoSummaryBox = document.querySelector('#undo-summary');
+const undoConflicts = document.querySelector('#undo-conflicts');
+const undoApplyButton = document.querySelector('#undo-apply-button');
+let undoJobId = null;
+let undoJobPhase = null;
+let undoSummary = null;
+
+function setOllamaState(available, modelInstalled) {
+  ollamaState.classList.toggle('ready', available && modelInstalled);
+  ollamaState.replaceChildren();
+  const dot = document.createElement('span');
+  dot.className = 'state-dot';
+  const label = document.createElement('span');
+  label.textContent = !available ? 'Ollama not running' : modelInstalled ? 'Local model ready' : 'Download model first';
+  ollamaState.append(dot, label);
+}
+
+fetch('/api/status').then((response) => response.json()).then((data) => {
+  setOllamaState(data.available, data.modelInstalled);
+  if (data.modelId) modelInput.value = data.modelId;
+}).catch(() => setOllamaState(false, false));
+
+function formatBytes(value) {
+  const bytes = Number(value) || 0;
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ['KB', 'MB', 'GB', 'TB'];
+  let amount = bytes / 1024;
+  let index = 0;
+  while (amount >= 1024 && index < units.length - 1) {
+    amount /= 1024;
+    index += 1;
+  }
+  return `${amount.toFixed(1)} ${units[index]}`;
+}
+
+function setUndoState(label, state = '') {
+  undoState.textContent = label;
+  undoState.className = `run-state ${state}`;
+}
+
+function renderUndoSummary(summary) {
+  undoSummaryBox.replaceChildren();
+  const values = [
+    ['Files in Unsorted', summary.sourceFiles],
+    ['Eligible to move', summary.eligibleFiles],
+    ['Eligible size', formatBytes(summary.eligibleBytes)],
+    ['Name conflicts', summary.conflictFiles],
+    ['Existing root files', summary.rootFilesBefore],
+    ['Unsupported entries', summary.unsupportedEntries],
+  ];
+  for (const [label, value] of values) {
+    const card = document.createElement('div');
+    card.className = 'undo-stat';
+    const heading = document.createElement('span');
+    heading.textContent = label;
+    const number = document.createElement('strong');
+    number.textContent = String(value ?? 0);
+    card.append(heading, number);
+    undoSummaryBox.append(card);
+  }
+
+  undoConflicts.replaceChildren();
+  const samples = [...(summary.conflictSamples || []), ...(summary.unsupportedSamples || [])].slice(0, 100);
+  if (samples.length) {
+    undoConflicts.hidden = false;
+    const heading = document.createElement('h3');
+    heading.textContent = 'Items that will stay in place';
+    const list = document.createElement('ul');
+    for (const item of samples) {
+      const row = document.createElement('li');
+      row.textContent = `${item.name}: ${item.reason}`;
+      list.append(row);
+    }
+    undoConflicts.append(heading, list);
+  } else {
+    undoConflicts.hidden = true;
+  }
+}
+
+function showUndoJob(data) {
+  undoPanel.hidden = false;
+  undoJobId = data.jobId;
+  undoJobPhase = data.phase;
+  undoSummary = data.summary;
+  if (undoSummary) renderUndoSummary(undoSummary);
+  const verification = data.verification;
+  if (verification) {
+    undoTitle.textContent = verification.verificationPassed ? 'Recovery verified' : 'Recovery needs review';
+    undoStatus.textContent = `${verification.verifiedFiles} files verified (${formatBytes(verification.verifiedBytes)}). ${verification.conflicts} conflicts remain in Unsorted; Unsorted was not deleted.`;
+    setUndoState(verification.phase === 'complete' ? 'Complete' : 'Review', verification.verificationPassed ? 'complete' : 'failed');
+  } else if (['ready', 'applying', 'partial'].includes(data.phase)) {
+    undoTitle.textContent = data.phase === 'ready' ? 'Review before moving' : 'Recovery can resume';
+    const remaining = data.remainingFiles ?? data.summary?.eligibleFiles ?? 0;
+    undoStatus.textContent = data.phase === 'ready'
+      ? `${data.summary?.eligibleFiles ?? 0} files (${formatBytes(data.summary?.eligibleBytes)}) can move. ${data.summary?.conflictFiles ?? 0} filename conflicts will remain in Unsorted.`
+      : `${remaining} files remain eligible to move. Review the saved plan before resuming.`;
+    setUndoState(data.phase === 'ready' ? 'Preview ready' : 'Resume available');
+  }
+  const complete = ['complete', 'completed_with_conflicts'].includes(data.phase);
+  const remainingFiles = data.remainingFiles ?? undoSummary?.eligibleFiles ?? 0;
+  const remainingBytes = data.remainingBytes ?? undoSummary?.eligibleBytes ?? 0;
+  undoApplyButton.disabled = complete || !undoSummary || remainingFiles === 0;
+  undoApplyButton.dataset.remainingFiles = String(remainingFiles);
+  undoApplyButton.dataset.remainingBytes = String(remainingBytes);
+  undoApplyButton.querySelector('span').textContent = ['applying', 'partial'].includes(data.phase) ? 'Resume recovery' : 'Move eligible files';
+  if (undoJobId) {
+    try { localStorage.setItem('fileOrganizerUndoJob', undoJobId); } catch {}
+  }
+}
+
+async function restoreSavedUndoJob() {
+  let savedId;
+  try { savedId = localStorage.getItem('fileOrganizerUndoJob'); } catch { return; }
+  if (!savedId) return;
+  try {
+    const response = await fetch(`/api/deorganize/job?jobId=${encodeURIComponent(savedId)}`);
+    if (response.ok) showUndoJob(await response.json());
+  } catch {
+    // A saved recovery remains available even when the local app is offline.
+  }
+}
+
+async function consumeUndoEvents(response, onEvent) {
+  if (!response.ok) {
+    let detail = '';
+    try {
+      const payload = await response.json();
+      detail = payload.error || '';
+    } catch {
+      detail = (await response.text()).trim();
+    }
+    if (response.status === 404 && (!detail || detail === 'Not found.')) {
+      throw new Error('The running server does not recognize the recovery preview endpoint. Stop it, restart this project with npm start, and refresh the page. No files were changed.');
+    }
+    throw new Error(detail || `Recovery request failed (HTTP ${response.status}).`);
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const blocks = buffer.split('\n\n');
+    buffer = blocks.pop() || '';
+    for (const block of blocks) {
+      const line = block.split('\n').find((part) => part.startsWith('data: '));
+      if (line) onEvent(JSON.parse(line.slice(6)));
+    }
+  }
+}
+
+undoForm.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  if (undoJobId && ['applying', 'partial'].includes(undoJobPhase) &&
+      !window.confirm('Create a fresh preview from the current folder state? The existing recovery log will be kept, and this preview will not move files.')) return;
+  undoPanel.hidden = false;
+  undoTitle.textContent = 'Building a read-only preview';
+  undoStatus.textContent = 'Scanning names and file sizes. Nothing in Downloads will be moved.';
+  setUndoState('Scanning');
+  undoPreviewButton.disabled = true;
+  undoApplyButton.disabled = true;
+  undoSummaryBox.replaceChildren();
+  undoConflicts.hidden = true;
+  undoJobId = null;
+  undoSummary = null;
+  try {
+    let previewReceived = false;
+    await consumeUndoEvents(await fetch('/api/deorganize/preview', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ directory: undoDirectoryInput.value }),
+    }), (message) => {
+      if (message.type === 'progress') undoStatus.textContent = message.message || `Scanned ${message.filesScanned ?? message.seen ?? 0} entries; ${message.eligibleFiles ?? 0} eligible so far.`;
+      if (message.type === 'preview') {
+        previewReceived = true;
+        showUndoJob(message);
+      }
+      if (message.type === 'error') throw new Error(message.message);
+    });
+    if (!previewReceived) throw new Error('Preview stream ended before a recovery plan was returned.');
+  } catch (error) {
+    undoTitle.textContent = 'Preview could not be created';
+    undoStatus.textContent = error.message;
+    setUndoState('No changes made', 'failed');
+  } finally {
+    undoPreviewButton.disabled = false;
+  }
+});
+
+undoApplyButton.addEventListener('click', async () => {
+  if (!undoJobId || !undoSummary) return;
+  const canResume = ['applying', 'partial'].includes(undoJobPhase);
+  const moveCount = Number(undoApplyButton.dataset.remainingFiles || undoSummary.eligibleFiles || 0);
+  const moveBytes = Number(undoApplyButton.dataset.remainingBytes || undoSummary.eligibleBytes || 0);
+  const action = canResume ? 'Resume the saved recovery' : 'Move the eligible files';
+  if (!window.confirm(`${action} for ${moveCount} file(s) (${formatBytes(moveBytes)}) from Unsorted to the Downloads root? Existing-name conflicts will stay in Unsorted. No files will be overwritten and no directories will be deleted.`)) return;
+  undoApplyButton.disabled = true;
+  undoPreviewButton.disabled = true;
+  undoTitle.textContent = 'Moving files in batches';
+  undoStatus.textContent = 'Recovery is running. The Unsorted folder will be kept.';
+  setUndoState('Working');
+  try {
+    let recoveryCompleted = false;
+    await consumeUndoEvents(await fetch('/api/deorganize/apply', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jobId: undoJobId, directory: undoDirectoryInput.value, confirmed: true }),
+    }), (message) => {
+      if (message.type === 'progress') {
+        undoStatus.textContent = message.phase === 'verify'
+          ? `Verifying ${message.processed ?? 0} of ${message.total ?? 0} moved files…`
+          : `Processed ${message.processed ?? message.filesScanned ?? 0} of ${message.total ?? message.eligibleFiles ?? 0} file(s); ${message.movedThisRun ?? 0} moved this run.`;
+      }
+      if (message.type === 'complete') {
+        recoveryCompleted = true;
+        undoJobPhase = message.summary.phase;
+        showUndoJob({ jobId: undoJobId, phase: message.summary.phase, summary: undoSummary, verification: message.summary });
+      }
+      if (message.type === 'error') throw new Error(message.message);
+    });
+    if (!recoveryCompleted) throw new Error('Recovery stream ended before verification completed.');
+  } catch (error) {
+    undoTitle.textContent = 'Recovery paused';
+    undoStatus.textContent = `${error.message} The saved manifest can be used to resume after reviewing the folder.`;
+    undoJobPhase = 'partial';
+    setUndoState('Resume available', 'failed');
+  } finally {
+    undoPreviewButton.disabled = false;
+    if (undoJobPhase !== 'complete' && undoJobPhase !== 'completed_with_conflicts') undoApplyButton.disabled = false;
+  }
+});
+
+void restoreSavedUndoJob();
+
+function toolLabel(name) {
+  return ({
+    'files.list_directory': 'List directory',
+    'files.read_file': 'Read file',
+    'files.create_subdirectory': 'Create subdirectory',
+    'files.remove_empty_subdirectory': 'Remove empty subdirectory',
+    'files.move_file': 'Move file',
+  })[name] || name;
+}
+
+function argumentsLabel(args = {}) {
+  const fields = Object.entries(args).filter(([, value]) => typeof value === 'string');
+  if (!fields.length) return 'No arguments';
+  return fields.map(([key, value]) => `${key}: ${value}`).join(' · ');
+}
+
+function renderTool(event) {
+  const identity = event.callId || `${event.source}-${event.name}-${argumentsLabel(event.arguments)}`;
+  let row = items.get(identity);
+  if (!row) {
+    row = document.createElement('article');
+    row.className = 'tool-row';
+    const icon = document.createElement('span');
+    icon.className = 'tool-icon';
+    icon.textContent = '↗';
+    const copy = document.createElement('div');
+    copy.className = 'tool-copy';
+    const heading = document.createElement('div');
+    heading.className = 'tool-title';
+    const label = document.createElement('span');
+    label.className = 'tool-name';
+    const source = document.createElement('span');
+    source.className = 'tool-source';
+    const detail = document.createElement('div');
+    detail.className = 'tool-arguments';
+    const status = document.createElement('span');
+    status.className = 'tool-status';
+    heading.append(label, source);
+    copy.append(heading, detail);
+    row.append(icon, copy, status);
+    toolList.prepend(row);
+    items.set(identity, row);
+  }
+  row.querySelector('.tool-name').textContent = toolLabel(event.name);
+  row.querySelector('.tool-source').textContent = event.source === 'preparation' ? 'PREP' : 'AGENT';
+  row.querySelector('.tool-arguments').textContent = argumentsLabel(event.arguments);
+  const status = row.querySelector('.tool-status');
+  status.textContent = event.status === 'completed' ? 'Done' : event.status === 'failed' ? 'Failed' : 'Running';
+  status.className = `tool-status ${event.status}`;
+  if (event.error) row.querySelector('.tool-arguments').textContent += ` · ${event.error}`;
+}
+
+function showError(message) {
+  panel.hidden = false;
+  title.textContent = 'Could not organize this folder';
+  statusMessage.textContent = message;
+  runState.className = 'run-state failed';
+  runState.textContent = 'Needs attention';
+  button.disabled = false;
+}
+
+form.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  // Phase 0: a disabled button is a UI affordance; this guard also blocks implicit/programmatic submits.
+  return;
+
+  if (!window.confirm(`Organize files in “${directoryInput.value.trim()}”? Files will be moved into subfolders. File names and text contents the agent reads will be sent to your local Ollama model.`)) return;
+  panel.hidden = false;
+  title.textContent = 'Getting things in order';
+  statusMessage.textContent = 'Connecting to the local organizer…';
+  runState.className = 'run-state';
+  runState.replaceChildren();
+  const spinner = document.createElement('span');
+  spinner.className = 'spinner';
+  runState.append(spinner, document.createTextNode(' Working'));
+  toolList.replaceChildren();
+  items.clear();
+  resultBox.hidden = true;
+  resultBox.textContent = '';
+  button.disabled = true;
+
+  try {
+    const response = await fetch('/api/organize', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ directory: directoryInput.value, modelId: modelInput.value }),
+    });
+    if (!response.ok) {
+      const data = await response.json();
+      throw new Error(data.error || 'The organizer could not start.');
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const chunks = buffer.split('\n\n');
+      buffer = chunks.pop() || '';
+      for (const chunk of chunks) {
+        const line = chunk.split('\n').find((part) => part.startsWith('data: '));
+        if (!line) continue;
+        const message = JSON.parse(line.slice(6));
+        if (message.type === 'status') statusMessage.textContent = message.message;
+        if (message.type === 'tool') renderTool(message);
+        if (message.type === 'text') {
+          resultBox.hidden = false;
+          resultBox.textContent = message.text;
+        }
+        if (message.type === 'error') showError(message.message);
+        if (message.type === 'done') {
+          title.textContent = 'All sorted';
+          statusMessage.textContent = message.message;
+          runState.className = 'run-state complete';
+          runState.textContent = 'Complete';
+        }
+      }
+    }
+    if (!runState.classList.contains('complete') && !runState.classList.contains('failed')) {
+      showError('The connection ended before the organizer confirmed completion. Check the folder before trying again.');
+    }
+  } catch (error) {
+    showError(error.message);
+  } finally {
+    button.disabled = false;
+  }
+});
