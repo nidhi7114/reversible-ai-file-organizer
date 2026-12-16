@@ -6,6 +6,8 @@ import { homedir } from 'node:os';
 import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { Harness, AttemptOutput } from '@openworkerai/harness-sdk';
 import { applyUndo, createUndoPreview, getUndoJob } from './recovery.mjs';
+import { resolveReadableDirectory } from './filesystem-safety.mjs';
+import { scanDirectory } from './scanner.mjs';
 
 const port = Number(process.env.PORT || 3000);
 const host = '127.0.0.1';
@@ -14,6 +16,7 @@ const defaultModelId = 'qwen2.5:3b';
 const publicDirectory = new URL('./public/', import.meta.url);
 let organizing = false;
 let recoveryRunning = false;
+let scanRunning = false;
 
 async function getOllamaStatus(modelId) {
   try {
@@ -38,7 +41,11 @@ async function readRequest(request) {
     body += chunk;
     if (body.length > 16_384) throw new Error('Request is too large.');
   }
-  return JSON.parse(body || '{}');
+  try {
+    return JSON.parse(body || '{}');
+  } catch {
+    throw new Error('Request body must contain valid JSON.');
+  }
 }
 
 function eventStream(response) {
@@ -394,7 +401,7 @@ function originIsLocal(request) {
 
 async function previewUndo(request, response) {
   if (!originIsLocal(request)) return sendJson(response, 403, { error: 'Requests must come from this local app.' });
-  if (organizing || recoveryRunning) return sendJson(response, 409, { error: 'Another file operation is already in progress.' });
+  if (organizing || recoveryRunning || scanRunning) return sendJson(response, 409, { error: 'Another file operation is already in progress.' });
   let body;
   try {
     body = await readRequest(request);
@@ -407,7 +414,7 @@ async function previewUndo(request, response) {
   } catch (error) {
     return sendJson(response, 400, { error: error.message });
   }
-  if (organizing || recoveryRunning) return sendJson(response, 409, { error: 'Another file operation is already in progress.' });
+  if (organizing || recoveryRunning || scanRunning) return sendJson(response, 409, { error: 'Another file operation is already in progress.' });
   recoveryRunning = true;
   const emit = eventStream(response);
   try {
@@ -423,7 +430,7 @@ async function previewUndo(request, response) {
 
 async function applyUndoRequest(request, response) {
   if (!originIsLocal(request)) return sendJson(response, 403, { error: 'Requests must come from this local app.' });
-  if (organizing || recoveryRunning) return sendJson(response, 409, { error: 'Another file operation is already in progress.' });
+  if (organizing || recoveryRunning || scanRunning) return sendJson(response, 409, { error: 'Another file operation is already in progress.' });
   let body;
   try {
     body = await readRequest(request);
@@ -432,7 +439,7 @@ async function applyUndoRequest(request, response) {
   }
   if (body.confirmed !== true) return sendJson(response, 400, { error: 'Explicit confirmation is required before moving files.' });
   if (typeof body.jobId !== 'string') return sendJson(response, 400, { error: 'A recovery preview is required.' });
-  if (organizing || recoveryRunning) return sendJson(response, 409, { error: 'Another file operation is already in progress.' });
+  if (organizing || recoveryRunning || scanRunning) return sendJson(response, 409, { error: 'Another file operation is already in progress.' });
   recoveryRunning = true;
   const emit = eventStream(response);
   try {
@@ -446,6 +453,43 @@ async function applyUndoRequest(request, response) {
   }
 }
 
+async function previewScan(request, response) {
+  if (!originIsLocal(request)) return sendJson(response, 403, { error: 'Requests must come from this local app.' });
+  if (organizing || recoveryRunning || scanRunning) return sendJson(response, 409, { error: 'Another file operation is already in progress.' });
+  let body;
+  try {
+    body = await readRequest(request);
+  } catch (error) {
+    return sendJson(response, 400, { error: error.message });
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return sendJson(response, 400, { error: 'Request body must be a JSON object.' });
+  if (typeof body.directory !== 'string' || !body.directory.trim()) return sendJson(response, 400, { error: 'Directory must be a non-empty string.' });
+  let directory;
+  try {
+    directory = await resolveReadableDirectory(body.directory);
+  } catch (error) {
+    return sendJson(response, 400, { error: error.message });
+  }
+  if (organizing || recoveryRunning || scanRunning) return sendJson(response, 409, { error: 'Another file operation is already in progress.' });
+  scanRunning = true;
+  const emit = eventStream(response);
+  const controller = new AbortController();
+  response.once('close', () => controller.abort());
+  try {
+    emit({ type: 'progress', message: 'Scanning names and metadata only. File contents are not opened.' });
+    const result = await scanDirectory(directory, {
+      signal: controller.signal,
+      onProgress: (progress) => emit({ type: 'progress', ...progress }),
+    });
+    emit({ type: 'scan', root: result.root, summary: result.summary });
+  } catch (error) {
+    if (!response.destroyed) emit({ type: 'error', message: error.message || 'Could not scan this directory.' });
+  } finally {
+    scanRunning = false;
+    if (!response.destroyed) response.end();
+  }
+}
+
 const server = createServer(async (request, response) => {
   const url = new URL(request.url, `http://${host}:${port}`);
   if (request.method === 'GET' && url.pathname === '/api/status') {
@@ -453,6 +497,7 @@ const server = createServer(async (request, response) => {
     return sendJson(response, 200, { ...await getOllamaStatus(modelId), modelId });
   }
   if (request.method === 'POST' && url.pathname === '/api/organize') return organize(request, response);
+  if (request.method === 'POST' && url.pathname === '/api/scan') return previewScan(request, response);
   if (request.method === 'POST' && url.pathname === '/api/deorganize/preview') return previewUndo(request, response);
   if (request.method === 'POST' && url.pathname === '/api/deorganize/apply') return applyUndoRequest(request, response);
   if (request.method === 'GET' && url.pathname === '/api/deorganize/job') {

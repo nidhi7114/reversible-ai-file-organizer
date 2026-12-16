@@ -1,6 +1,6 @@
 # Tidyfiles
 
-A localhost-only web app for flattening and organizing a selected folder with the OpenWorker Harness SDK. The default `Downloads/` path resolves to the current user's Downloads folder.
+A localhost-only file management app with a read-only scanner, Ollama, and the OpenWorker Harness SDK. The default `Downloads/` path resolves to the current user's Downloads folder.
 
 ## Install Ollama and the model
 
@@ -36,6 +36,22 @@ Open <http://127.0.0.1:3000>. The app connects to Ollama's local OpenAI-compatib
 ## Organize status
 
 Organize is temporarily disabled while the preview-first, journaled workflow is being built. The previous workflow flattened nested files, renamed basename conflicts, removed empty directories, and could move remaining files into `Unsorted` after an AI failure. Do not use an older running server to organize files. The current server returns HTTP 410 for organize requests and the UI disables the Organize button.
+
+## Read-only directory scan
+
+Use **Inspect folder (read-only)** to inventory a selected directory. The scanner records relative paths, extensions, file sizes, modification timestamps, and filesystem identity metadata. It does not open file contents or change files. It reports progress and summarizes detected project roots, protected files, inaccessible entries, and skipped symbolic links, junctions, or other recognized reparse points. Existing folders are inventoried in place. `.git`, `node_modules`, detected project trees, installers, and archives are marked protected for the later planning workflow. A partial scan shows skipped items and must not be used to prepare moves.
+
+The scan API is `POST /api/scan`. Relative file paths reject traversal, Windows alternate data streams, reserved device names, and trailing dots or spaces. Scan records are streamed one at a time to callbacks; the scanner retains bounded samples and counters rather than a full file inventory. A future planner should stream records into a disk-backed staging manifest and paginate the preview rather than collect all metadata in a browser or unbounded array. Scan output is not a durable operation history.
+
+On Windows, the scanner uses the built-in Windows PowerShell/.NET `FileAttributes.ReparsePoint` flag in bounded batches, skips symlinks, junctions, volume mount points, and other tagged reparse entries, then checks canonical paths for directories. If the attribute check fails or times out, those entries are excluded and the scan is marked partial. No package is installed for this check. Platform-specific provider behavior still needs testing on target filesystems. Directory snapshots flag visible concurrent changes, but path-based checks cannot eliminate TOCTOU races. The later transaction engine must revalidate identity immediately before each move and fail closed on uncertain entries; it must not treat a scan as an atomic snapshot.
+
+Run the isolated scanner and path-safety fixtures, including a synthetic 63,000-file scan, with:
+
+```powershell
+npm test
+```
+
+The 63,000-file scanner benchmark samples the test Node process's RSS and V8 heap every 20 ms and reports baseline, sampled peak, and final values alongside scan duration and progress count. Sampling can miss brief peaks and does not include a Windows PowerShell child process. The API progress responsiveness test consumes the same SSE stream as the UI and measures client event-loop timer delay while applying progress updates; it is a Node client surrogate, not a browser paint/input-latency measurement. No browser automation package is currently installed.
 
 ## Undo a failed flattening run
 

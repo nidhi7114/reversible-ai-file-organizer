@@ -9,6 +9,15 @@ const runState = document.querySelector('#run-state');
 const statusMessage = document.querySelector('#status-message');
 const toolList = document.querySelector('#tool-list');
 const resultBox = document.querySelector('#agent-result');
+const scanButton = document.querySelector('#scan-button');
+const scanPanel = document.querySelector('#scan-panel');
+const scanTitle = document.querySelector('#scan-title');
+const scanState = document.querySelector('#scan-state');
+const scanStatus = document.querySelector('#scan-status');
+const scanSummary = document.querySelector('#scan-summary');
+const scanProjects = document.querySelector('#scan-projects');
+const scanSamples = document.querySelector('#scan-samples');
+const scanSkipped = document.querySelector('#scan-skipped');
 const items = new Map();
 const undoForm = document.querySelector('#undo-form');
 const undoDirectoryInput = document.querySelector('#undo-directory');
@@ -51,6 +60,121 @@ function formatBytes(value) {
   }
   return `${amount.toFixed(1)} ${units[index]}`;
 }
+
+function renderScan(summary) {
+  scanSummary.replaceChildren();
+  const values = [
+    ['Files', summary.files], ['Folders', summary.directories], ['Total size', formatBytes(summary.bytes)],
+    ['Detected projects', summary.detectedProjectCount], ['Protected files', summary.protectedFiles], ['Protected folders', summary.protectedDirectories],
+    ['Skipped links / reparse points', summary.reparsePointsSkipped], ['Inaccessible entries', summary.inaccessibleEntries],
+    ['Unsupported or skipped entries', summary.unsupportedEntries], ['Changed entries', summary.changedEntries],
+    ['Changed folders', summary.changedDirectories],
+  ];
+  for (const [label, value] of values) {
+    const card = document.createElement('div');
+    card.className = 'undo-stat';
+    const heading = document.createElement('span');
+    heading.textContent = label;
+    const number = document.createElement('strong');
+    number.textContent = String(value ?? 0);
+    card.append(heading, number);
+    scanSummary.append(card);
+  }
+
+  scanProjects.replaceChildren();
+  const projects = summary.detectedProjects || [];
+  if (projects.length) {
+    scanProjects.hidden = false;
+    const heading = document.createElement('h3');
+    heading.textContent = `Detected project roots (showing ${projects.length} of ${summary.detectedProjectCount})`;
+    const list = document.createElement('ul');
+    for (const project of projects) {
+      const item = document.createElement('li');
+      item.textContent = project.path;
+      list.append(item);
+    }
+    scanProjects.append(heading, list);
+  } else scanProjects.hidden = true;
+
+  scanSamples.replaceChildren();
+  const samples = summary.samples || [];
+  if (samples.length) {
+    scanSamples.hidden = false;
+    const heading = document.createElement('h3');
+    heading.textContent = 'Metadata sample';
+    const list = document.createElement('ul');
+    for (const sample of samples.slice(0, 20)) {
+      const item = document.createElement('li');
+      const protection = sample.protected ? ` — protected: ${sample.protectionReason}` : '';
+      item.textContent = `${sample.path} — ${sample.extension || 'no extension'} · ${formatBytes(sample.size)}${protection}`;
+      list.append(item);
+    }
+    scanSamples.append(heading, list);
+  } else scanSamples.hidden = true;
+
+  scanSkipped.replaceChildren();
+  const skipped = summary.unsupportedSamples || [];
+  if (skipped.length) {
+    scanSkipped.hidden = false;
+    const heading = document.createElement('h3');
+    heading.textContent = 'Skipped items (representative sample)';
+    const list = document.createElement('ul');
+    for (const entry of skipped.slice(0, 20)) {
+      const item = document.createElement('li');
+      item.textContent = `${entry.path}: ${entry.reason}`;
+      list.append(item);
+    }
+    scanSkipped.append(heading, list);
+  } else scanSkipped.hidden = true;
+}
+
+scanButton.addEventListener('click', async () => {
+  scanPanel.hidden = false;
+  scanTitle.textContent = 'Scanning selected folder';
+  scanStatus.textContent = 'Reading directory names and file metadata only. File contents are not opened.';
+  scanState.textContent = 'Scanning';
+  scanState.className = 'run-state';
+  scanSummary.replaceChildren();
+  scanProjects.hidden = true;
+  scanSamples.hidden = true;
+  scanSkipped.hidden = true;
+  scanButton.disabled = true;
+  try {
+    let scanReceived = false;
+    await consumeUndoEvents(await fetch('/api/scan', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ directory: directoryInput.value }),
+    }), (message) => {
+      if (message.type === 'progress') {
+        if (message.phase === 'project-detection') scanStatus.textContent = `Checking project markers: ${message.entriesSeen ?? 0} entries inspected.`;
+        else scanStatus.textContent = message.final
+          ? `Scanned ${message.entriesSeen} entries.`
+          : `Scanned ${message.entriesSeen ?? 0} entries; found ${message.files ?? 0} files and ${message.directories ?? 0} folders.`;
+      }
+      if (message.type === 'scan') {
+        scanReceived = true;
+        const { summary } = message;
+        scanTitle.textContent = summary.complete ? 'Read-only scan complete' : 'Scan completed with skipped items';
+        scanStatus.textContent = summary.complete
+          ? `Scanned ${message.root}. No file contents were read and no changes were made.`
+          : `Partial inventory of ${message.root}: ${summary.unsupportedEntries} item(s) were skipped or changed during scanning. Review the skipped-item sample; incomplete scans must not be used to prepare moves.`;
+        scanState.textContent = summary.complete ? 'Complete' : 'Partial';
+        scanState.className = `run-state ${summary.complete ? 'complete' : 'partial'}`;
+        renderScan(message.summary);
+      }
+      if (message.type === 'error') throw new Error(message.message);
+    });
+    if (!scanReceived) throw new Error('Scan stream ended before a result was returned.');
+  } catch (error) {
+    scanTitle.textContent = 'Scan could not be completed';
+    scanStatus.textContent = `${error.message} No files were changed.`;
+    scanState.textContent = 'Failed';
+    scanState.className = 'run-state failed';
+  } finally {
+    scanButton.disabled = false;
+  }
+});
 
 function setUndoState(label, state = '') {
   undoState.textContent = label;
