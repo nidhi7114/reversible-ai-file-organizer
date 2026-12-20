@@ -8,6 +8,11 @@ import { Harness, AttemptOutput } from '@openworkerai/harness-sdk';
 import { applyUndo, createUndoPreview, getUndoJob } from './recovery.mjs';
 import { resolveReadableDirectory } from './filesystem-safety.mjs';
 import { scanDirectory } from './scanner.mjs';
+import { openPlanStore, defaultPlanDatabasePath } from './plan-store.mjs';
+import { stageScanToPlan } from './scan-stager.mjs';
+import { categoryName, classifyPlan } from './classification.mjs';
+import { classifyReviewEntriesWithOllama } from './ollama-classifier.mjs';
+import { markInterruptedPlans, validateAndDigestPlan } from './plan-engine.mjs';
 
 const port = Number(process.env.PORT || 3000);
 const host = '127.0.0.1';
@@ -15,8 +20,20 @@ const ollamaBaseUrl = 'http://127.0.0.1:11434/v1';
 const defaultModelId = 'qwen2.5:3b';
 const publicDirectory = new URL('./public/', import.meta.url);
 let organizing = false;
-let recoveryRunning = false;
-let scanRunning = false;
+let activeOperation = null;
+let planStorePromise;
+const activePlanControllers = new Map();
+
+async function getPlanStore() {
+  if (!planStorePromise) {
+    const databasePath = process.env.PLAN_DATABASE_PATH || defaultPlanDatabasePath();
+    planStorePromise = openPlanStore({ databasePath }).then(async (store) => {
+      await markInterruptedPlans(store);
+      return store;
+    });
+  }
+  return planStorePromise;
+}
 
 async function getOllamaStatus(modelId) {
   try {
@@ -247,7 +264,7 @@ async function organize(request, response) {
   });
 
   // Legacy flatten-and-fallback workflow remains unreachable until its safe replacement is ready.
-  if (organizing || recoveryRunning) return sendJson(response, 409, { error: 'Another file operation is already in progress.' });
+  if (organizing || activeOperation) return sendJson(response, 409, { error: 'Another file operation is already in progress.' });
   const origin = request.headers.origin;
   if (origin && origin !== `http://${host}:${port}`) return sendJson(response, 403, { error: 'Requests must come from this local app.' });
   let body;
@@ -276,7 +293,7 @@ async function organize(request, response) {
     return sendJson(response, 400, { error: `Cannot access that directory: ${error.message}` });
   }
 
-  if (organizing || recoveryRunning) return sendJson(response, 409, { error: 'Another file operation is already in progress.' });
+  if (organizing || activeOperation) return sendJson(response, 409, { error: 'Another file operation is already in progress.' });
   organizing = true;
   const emit = eventStream(response);
   const abort = new AbortController();
@@ -401,7 +418,6 @@ function originIsLocal(request) {
 
 async function previewUndo(request, response) {
   if (!originIsLocal(request)) return sendJson(response, 403, { error: 'Requests must come from this local app.' });
-  if (organizing || recoveryRunning || scanRunning) return sendJson(response, 409, { error: 'Another file operation is already in progress.' });
   let body;
   try {
     body = await readRequest(request);
@@ -414,23 +430,21 @@ async function previewUndo(request, response) {
   } catch (error) {
     return sendJson(response, 400, { error: error.message });
   }
-  if (organizing || recoveryRunning || scanRunning) return sendJson(response, 409, { error: 'Another file operation is already in progress.' });
-  recoveryRunning = true;
-  const emit = eventStream(response);
-  try {
-    emit({ type: 'progress', phase: 'preview', message: 'Preparing a read-only recovery preview…' });
-    await createUndoPreview(directory, emit);
-  } catch (error) {
-    if (!response.destroyed) emit({ type: 'error', message: error.message || 'Could not create the recovery preview.' });
-  } finally {
-    recoveryRunning = false;
-    if (!response.destroyed) response.end();
-  }
+  return withOperationLock(response, 'Another file operation is already in progress.', async () => {
+    const emit = eventStream(response);
+    try {
+      emit({ type: 'progress', phase: 'preview', message: 'Preparing a read-only recovery preview…' });
+      await createUndoPreview(directory, emit);
+    } catch (error) {
+      if (!response.destroyed) emit({ type: 'error', message: error.message || 'Could not create the recovery preview.' });
+    } finally {
+      if (!response.destroyed) response.end();
+    }
+  });
 }
 
 async function applyUndoRequest(request, response) {
   if (!originIsLocal(request)) return sendJson(response, 403, { error: 'Requests must come from this local app.' });
-  if (organizing || recoveryRunning || scanRunning) return sendJson(response, 409, { error: 'Another file operation is already in progress.' });
   let body;
   try {
     body = await readRequest(request);
@@ -439,23 +453,295 @@ async function applyUndoRequest(request, response) {
   }
   if (body.confirmed !== true) return sendJson(response, 400, { error: 'Explicit confirmation is required before moving files.' });
   if (typeof body.jobId !== 'string') return sendJson(response, 400, { error: 'A recovery preview is required.' });
-  if (organizing || recoveryRunning || scanRunning) return sendJson(response, 409, { error: 'Another file operation is already in progress.' });
-  recoveryRunning = true;
+  return withOperationLock(response, 'Another file operation is already in progress.', async () => {
+    const emit = eventStream(response);
+    try {
+      if (typeof body.directory !== 'string' || !body.directory.trim()) throw new Error('Select the Downloads directory from the preview.');
+      await applyUndo(body.jobId, body.confirmed, resolveDirectory(body.directory), emit);
+    } catch (error) {
+      if (!response.destroyed) emit({ type: 'error', message: error.message || 'Recovery did not complete.' });
+    } finally {
+      if (!response.destroyed) response.end();
+    }
+  });
+}
+
+function acquireOperationLock() {
+  // JavaScript runs this check-and-set synchronously: no await may be added here.
+  if (activeOperation || organizing) return null;
+  const token = Symbol('file-operation');
+  activeOperation = token;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    if (activeOperation === token) activeOperation = null;
+  };
+}
+
+function withOperationLock(response, message, action) {
+  const release = acquireOperationLock();
+  if (!release) return sendJson(response, 409, { error: message });
+  return (async () => {
+    try { return await action(); }
+    finally { release(); }
+  })();
+}
+
+function planForResponse(plan) {
+  if (!plan) return null;
+  const { root_path: rootPath, root_identity_json: rootIdentityJson, ...rest } = plan;
+  return { ...rest, rootIdentity: plan.root_identity, summary: plan.summary };
+}
+
+async function runPlanWork(store, planId, version, controller, emit = () => {}) {
+  const plan = store.getPlan(planId, version);
+  emit({ type: 'progress', phase: 'scan', message: 'Scanning names and metadata only; file contents are not opened.' });
+  const staged = await stageScanToPlan(store, planId, version, plan.root_path, {
+    signal: controller.signal,
+    onProgress: (progress) => emit({ type: 'progress', ...progress }),
+  });
+  if (!staged.summary.complete) {
+    return { status: 'partial', digest: null, summary: staged.summary };
+  }
+  if (controller.signal.aborted) throw Object.assign(new Error('Planning was cancelled.'), { name: 'AbortError' });
+  await classifyPlan(store, planId, version, {
+    onProgress: (progress) => emit({ type: 'progress', ...progress }),
+    yieldControl: async () => {
+      await new Promise((resolveYield) => setImmediate(resolveYield));
+      if (controller.signal.aborted) throw Object.assign(new Error('Planning was cancelled.'), { name: 'AbortError' });
+    },
+  });
+  const current = store.getPlan(planId, version);
+  if (current.ai_enabled) {
+    const ai = await classifyReviewEntriesWithOllama(store, planId, version, {
+      signal: controller.signal,
+      onProgress: (progress) => emit({ type: 'progress', phase: 'classification', ...progress }),
+    });
+    emit({ type: 'progress', phase: 'classification', message: `Reviewed ${ai.processed} filenames with local Ollama.` });
+  }
+  if (controller.signal.aborted) throw Object.assign(new Error('Planning was cancelled.'), { name: 'AbortError' });
+  store.setStatus(planId, version, 'validating');
+  return validateAndDigestPlan(store, planId, version, {
+    signal: controller.signal,
+    onProgress: (progress) => emit({ type: 'progress', phase: 'validation', ...progress }),
+  });
+}
+
+async function createPlanRequest(request, response) {
+  if (!originIsLocal(request)) return sendJson(response, 403, { error: 'Requests must come from this local app.' });
+  let body;
+  try { body = await readRequest(request); } catch (error) { return sendJson(response, 400, { error: error.message }); }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return sendJson(response, 400, { error: 'Request body must be a JSON object.' });
+  if (typeof body.directory !== 'string' || !body.directory.trim()) return sendJson(response, 400, { error: 'Directory must be a non-empty string.' });
+  if (body.scopeMode !== undefined && !['preserve', 'tree'].includes(body.scopeMode)) return sendJson(response, 400, { error: 'Scope mode must be preserve or tree.' });
+  if (body.aiEnabled !== undefined && typeof body.aiEnabled !== 'boolean') return sendJson(response, 400, { error: 'AI enabled must be a boolean.' });
+  let root;
+  try { root = await resolveReadableDirectory(body.directory); } catch (error) { return sendJson(response, 400, { error: error.message }); }
+  const modelName = typeof body.modelName === 'string' ? body.modelName.trim() : process.env.MODEL_ID?.trim() || defaultModelId;
+  if (!modelName || modelName.length > 128) return sendJson(response, 400, { error: 'Model name must be between 1 and 128 characters.' });
+  return withOperationLock(response, 'Another scan or recovery task is already in progress.', async () => {
+  const store = await getPlanStore();
+  const planId = store.createPlan({
+    rootPath: root,
+    scopeMode: body.scopeMode ?? 'preserve',
+    aiEnabled: body.aiEnabled === true,
+    modelName,
+    rulesVersion: 'phase2-rules-1',
+    plannerVersion: 'phase2-planner-1',
+  });
+  const controller = new AbortController();
+  activePlanControllers.set(planId, controller);
   const emit = eventStream(response);
+  response.once('close', () => { if (!response.writableEnded) controller.abort(); });
   try {
-    if (typeof body.directory !== 'string' || !body.directory.trim()) throw new Error('Select the Downloads directory from the preview.');
-    await applyUndo(body.jobId, body.confirmed, resolveDirectory(body.directory), emit);
+    emit({ type: 'plan-started', planId });
+    const result = await runPlanWork(store, planId, 1, controller, emit);
+    emit({ type: 'plan', plan: planForResponse(store.getPlan(planId, 1)), result });
   } catch (error) {
-    if (!response.destroyed) emit({ type: 'error', message: error.message || 'Recovery did not complete.' });
+    const plan = store.getPlan(planId, 1);
+    if (plan && ['scanning', 'classifying', 'validating'].includes(plan.status)) {
+      try { store.setStatus(planId, 1, error.name === 'AbortError' ? 'cancelled' : 'failed', { error: error.message || String(error) }); } catch {}
+    }
+    if (!response.destroyed) emit({ type: 'error', message: error.message || 'Could not prepare the organization plan.' });
   } finally {
-    recoveryRunning = false;
+    activePlanControllers.delete(planId);
     if (!response.destroyed) response.end();
   }
+  });
+}
+
+async function resumePlanRequest(request, response, planId) {
+  if (!originIsLocal(request)) return sendJson(response, 403, { error: 'Requests must come from this local app.' });
+  let body;
+  try { body = await readRequest(request); } catch (error) { return sendJson(response, 400, { error: error.message }); }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return sendJson(response, 400, { error: 'Request body must be a JSON object.' });
+  return withOperationLock(response, 'Another scan or recovery task is already in progress.', async () => {
+  const store = await getPlanStore();
+  const plan = store.getPlan(planId, Number.isInteger(body.version) ? body.version : undefined);
+  if (!plan) return sendJson(response, 404, { error: 'Plan not found.' });
+  try { store.resetIncompleteVersion(planId, plan.version); } catch (error) { return sendJson(response, 409, { error: error.message }); }
+  const controller = new AbortController();
+  activePlanControllers.set(planId, controller);
+  const emit = eventStream(response);
+  response.once('close', () => { if (!response.writableEnded) controller.abort(); });
+  try {
+    emit({ type: 'plan-started', planId, version: plan.version, resumed: true });
+    const result = await runPlanWork(store, planId, plan.version, controller, emit);
+    emit({ type: 'plan', plan: planForResponse(store.getPlan(planId, plan.version)), result });
+  } catch (error) {
+    const current = store.getPlan(planId, plan.version);
+    if (current && ['scanning', 'classifying', 'validating'].includes(current.status)) {
+      try { store.setStatus(planId, plan.version, error.name === 'AbortError' ? 'cancelled' : 'failed', { error: error.message || String(error) }); } catch {}
+    }
+    if (!response.destroyed) emit({ type: 'error', message: error.message || 'Could not resume planning.' });
+  } finally {
+    activePlanControllers.delete(planId);
+    if (!response.destroyed) response.end();
+  }
+  });
+}
+
+async function getPlanRequest(request, response, planId, url) {
+  if (!originIsLocal(request)) return sendJson(response, 403, { error: 'Requests must come from this local app.' });
+  const store = await getPlanStore();
+  const versionParam = url.searchParams.get('version');
+  const version = versionParam === null ? undefined : Number(versionParam);
+  if (version !== undefined && (!Number.isInteger(version) || version < 1)) return sendJson(response, 400, { error: 'Plan version is invalid.' });
+  const plan = store.getPlan(planId, version);
+  if (!plan) return sendJson(response, 404, { error: 'Plan not found.' });
+  return sendJson(response, 200, { plan: planForResponse(plan) });
+}
+
+async function getPlanEntriesRequest(request, response, planId, url) {
+  if (!originIsLocal(request)) return sendJson(response, 403, { error: 'Requests must come from this local app.' });
+  const store = await getPlanStore();
+  const version = Number(url.searchParams.get('version') || 1);
+  const limit = Number(url.searchParams.get('limit') || 100);
+  const afterPath = url.searchParams.get('afterPath') || '';
+  if (!Number.isInteger(version) || version < 1 || !Number.isInteger(limit) || limit < 1 || limit > 500 || afterPath.length > 4096) {
+    return sendJson(response, 400, { error: 'Plan page parameters are invalid.' });
+  }
+  try {
+    const entries = store.listEntries(planId, version, { afterPath, limit });
+    const nextCursor = entries.length === limit ? entries.at(-1).relative_path : null;
+    return sendJson(response, 200, { entries, nextCursor });
+  } catch (error) { return sendJson(response, 404, { error: error.message || 'Plan not found.' }); }
+}
+
+async function getPlanIssuesRequest(request, response, planId, url) {
+  if (!originIsLocal(request)) return sendJson(response, 403, { error: 'Requests must come from this local app.' });
+  const store = await getPlanStore();
+  const version = Number(url.searchParams.get('version') || 1);
+  const afterIssueId = Number(url.searchParams.get('afterIssueId') || 0);
+  try { return sendJson(response, 200, { issues: store.listIssues(planId, version, { afterIssueId }) }); }
+  catch (error) { return sendJson(response, 404, { error: error.message || 'Plan not found.' }); }
+}
+
+async function listPlansRequest(request, response, url) {
+  if (!originIsLocal(request)) return sendJson(response, 403, { error: 'Requests must come from this local app.' });
+  const store = await getPlanStore();
+  const limit = Number(url.searchParams.get('limit') || 50);
+  const offset = Number(url.searchParams.get('offset') || 0);
+  if (!Number.isInteger(limit) || limit < 1 || limit > 100 || !Number.isInteger(offset) || offset < 0) return sendJson(response, 400, { error: 'History page parameters are invalid.' });
+  return sendJson(response, 200, { plans: store.listPlans({ limit, offset }) });
+}
+
+async function cancelPlanRequest(request, response, planId) {
+  if (!originIsLocal(request)) return sendJson(response, 403, { error: 'Requests must come from this local app.' });
+  const controller = activePlanControllers.get(planId);
+  if (!controller) return sendJson(response, 409, { error: 'This plan has no active scan to cancel.' });
+  controller.abort();
+  return sendJson(response, 202, { cancelled: true, planId });
+}
+
+async function validatePlanRequest(request, response, planId) {
+  if (!originIsLocal(request)) return sendJson(response, 403, { error: 'Requests must come from this local app.' });
+  let body;
+  try { body = await readRequest(request); } catch (error) { return sendJson(response, 400, { error: error.message }); }
+  if (!body || typeof body !== 'object' || Array.isArray(body) || !Number.isInteger(body.version) || body.version < 1) {
+    return sendJson(response, 400, { error: 'An integer plan version is required for validation.' });
+  }
+  return withOperationLock(response, 'Another scan or recovery task is already in progress.', async () => {
+  const store = await getPlanStore();
+  const current = store.getPlan(planId, body.version);
+  if (!current) return sendJson(response, 404, { error: 'Plan not found.' });
+  if (!['preview_ready', 'needs_review', 'stale'].includes(current.status)) return sendJson(response, 409, { error: 'Only a completed plan can be revalidated. Rescan incomplete plans.' });
+  let version;
+  try { version = store.createNextVersion(planId, body.version); } catch (error) { return sendJson(response, 409, { error: error.message }); }
+  const controller = new AbortController();
+  activePlanControllers.set(planId, controller);
+  const emit = eventStream(response);
+  response.once('close', () => { if (!response.writableEnded) controller.abort(); });
+  try {
+    emit({ type: 'plan-started', planId, version, validating: true });
+    const result = await validateAndDigestPlan(store, planId, version, {
+      signal: controller.signal,
+      onProgress: (progress) => emit({ type: 'progress', ...progress }),
+    });
+    emit({ type: 'plan', plan: planForResponse(store.getPlan(planId, version)), result });
+  } catch (error) {
+    const plan = store.getPlan(planId, version);
+    if (plan && plan.status === 'validating') {
+      try { store.setStatus(planId, version, error.name === 'AbortError' ? 'cancelled' : 'failed', { error: error.message || String(error) }); } catch {}
+    }
+    if (!response.destroyed) emit({ type: 'error', message: error.message || 'Plan validation failed.' });
+  } finally {
+    activePlanControllers.delete(planId);
+    if (!response.destroyed) response.end();
+  }
+  });
+}
+
+async function editPlanEntryRequest(request, response, planId) {
+  if (!originIsLocal(request)) return sendJson(response, 403, { error: 'Requests must come from this local app.' });
+  let body;
+  try { body = await readRequest(request); } catch (error) { return sendJson(response, 400, { error: error.message }); }
+  if (!body || typeof body !== 'object' || Array.isArray(body) || !Number.isInteger(body.version) || body.version < 1 || typeof body.relativePath !== 'string') {
+    return sendJson(response, 400, { error: 'Plan version and relativePath are required.' });
+  }
+  if (!categoryName(body.categoryId) || !['move', 'keep', 'review'].includes(body.disposition)) {
+    return sendJson(response, 400, { error: 'Choose an allowed category and move, keep, or review disposition.' });
+  }
+  return withOperationLock(response, 'Another scan or recovery task is already in progress.', async () => {
+  const store = await getPlanStore();
+  const current = store.getPlan(planId, body.version);
+  if (!current || !['preview_ready', 'needs_review', 'stale'].includes(current.status)) return sendJson(response, 409, { error: 'Only a completed plan can be edited.' });
+  const entry = store.getEntry(planId, body.version, body.relativePath);
+  if (!entry) return sendJson(response, 404, { error: 'Plan entry not found.' });
+  if (entry.entry_kind !== 'file') return sendJson(response, 400, { error: 'Only file entries can be edited.' });
+  if (entry.protected) return sendJson(response, 409, { error: 'Protected project, installer, and archive entries cannot be proposed for movement.' });
+  let version;
+  try {
+    version = store.createNextVersion(planId, body.version);
+    store.updateEntry(planId, version, body.relativePath, {
+      category_id: body.categoryId,
+      confidence: body.disposition === 'move' ? 'high' : 'medium',
+      disposition: body.disposition,
+      destination_relative: null,
+      destination_key: null,
+      review_reason: body.disposition === 'review' ? 'User requested review.' : null,
+    });
+  } catch (error) { return sendJson(response, 400, { error: error.message }); }
+  const controller = new AbortController();
+  activePlanControllers.set(planId, controller);
+  try {
+    const result = await validateAndDigestPlan(store, planId, version, { signal: controller.signal });
+    return sendJson(response, 200, { plan: planForResponse(store.getPlan(planId, version)), result });
+  } catch (error) {
+    const plan = store.getPlan(planId, version);
+    if (plan && plan.status === 'validating') {
+      try { store.setStatus(planId, version, error.name === 'AbortError' ? 'cancelled' : 'failed', { error: error.message || String(error) }); } catch {}
+    }
+    return sendJson(response, 500, { error: error.message || 'Plan edit validation failed.' });
+  } finally {
+    activePlanControllers.delete(planId);
+  }
+  });
 }
 
 async function previewScan(request, response) {
   if (!originIsLocal(request)) return sendJson(response, 403, { error: 'Requests must come from this local app.' });
-  if (organizing || recoveryRunning || scanRunning) return sendJson(response, 409, { error: 'Another file operation is already in progress.' });
   let body;
   try {
     body = await readRequest(request);
@@ -470,8 +756,7 @@ async function previewScan(request, response) {
   } catch (error) {
     return sendJson(response, 400, { error: error.message });
   }
-  if (organizing || recoveryRunning || scanRunning) return sendJson(response, 409, { error: 'Another file operation is already in progress.' });
-  scanRunning = true;
+  return withOperationLock(response, 'Another file operation is already in progress.', async () => {
   const emit = eventStream(response);
   const controller = new AbortController();
   response.once('close', () => controller.abort());
@@ -485,9 +770,9 @@ async function previewScan(request, response) {
   } catch (error) {
     if (!response.destroyed) emit({ type: 'error', message: error.message || 'Could not scan this directory.' });
   } finally {
-    scanRunning = false;
     if (!response.destroyed) response.end();
   }
+  });
 }
 
 const server = createServer(async (request, response) => {
@@ -497,6 +782,20 @@ const server = createServer(async (request, response) => {
     return sendJson(response, 200, { ...await getOllamaStatus(modelId), modelId });
   }
   if (request.method === 'POST' && url.pathname === '/api/organize') return organize(request, response);
+  if (request.method === 'POST' && url.pathname === '/api/plans') return createPlanRequest(request, response);
+  if (request.method === 'GET' && url.pathname === '/api/plans') return listPlansRequest(request, response, url);
+  const planRoute = url.pathname.match(/^\/api\/plans\/([a-f0-9-]{36})(?:\/(entries|issues|cancel|resume|validate|entry))?$/i);
+  if (planRoute) {
+    const [, planId, action] = planRoute;
+    if (request.method === 'GET' && !action) return getPlanRequest(request, response, planId, url);
+    if (request.method === 'GET' && action === 'entries') return getPlanEntriesRequest(request, response, planId, url);
+    if (request.method === 'GET' && action === 'issues') return getPlanIssuesRequest(request, response, planId, url);
+    if (request.method === 'POST' && action === 'cancel') return cancelPlanRequest(request, response, planId);
+    if (request.method === 'POST' && action === 'resume') return resumePlanRequest(request, response, planId);
+    if (request.method === 'POST' && action === 'validate') return validatePlanRequest(request, response, planId);
+    if (request.method === 'PATCH' && action === 'entry') return editPlanEntryRequest(request, response, planId);
+    return sendJson(response, 404, { error: 'Plan route not found.' });
+  }
   if (request.method === 'POST' && url.pathname === '/api/scan') return previewScan(request, response);
   if (request.method === 'POST' && url.pathname === '/api/deorganize/preview') return previewUndo(request, response);
   if (request.method === 'POST' && url.pathname === '/api/deorganize/apply') return applyUndoRequest(request, response);
@@ -528,4 +827,8 @@ const server = createServer(async (request, response) => {
 });
 
 server.listen(port, host, () => console.log(`File Organizer ready at http://${host}:${port}`));
-for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => server.close(() => process.exit(0)));
+for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => {
+  for (const controller of activePlanControllers.values()) controller.abort();
+  server.closeAllConnections();
+  server.close(() => process.exit(0));
+});

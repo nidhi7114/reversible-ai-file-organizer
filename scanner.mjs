@@ -1,4 +1,5 @@
 import { lstat, opendir, realpath } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { basename, extname, join, relative, sep } from 'node:path';
 import { isPathWithinRoot, resolveCanonicalWithinRoot, resolveWithinRoot } from './filesystem-safety.mjs';
 import { createWindowsReparseInspector } from './windows-reparse.mjs';
@@ -70,7 +71,10 @@ function sameDirectorySnapshot(before, after) {
 async function directorySnapshot(path, lstatPath) {
   const stat = await lstatPath(path, { bigint: true });
   if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('Directory changed type or became a link during scan.');
-  return { dev: String(stat.dev), ino: String(stat.ino), mtimeNs: String(stat.mtimeNs), ctimeNs: String(stat.ctimeNs), size: String(stat.size) };
+  return {
+    dev: String(stat.dev), ino: String(stat.ino), mtimeNs: String(stat.mtimeNs),
+    ctimeNs: String(stat.ctimeNs), size: String(stat.size),
+  };
 }
 
 function outsideRoot(root, candidate) {
@@ -99,20 +103,34 @@ function relativeCanonicalPath(root, canonicalPath) {
   return relative(root, canonicalPath).split(sep).join('/');
 }
 
+function sourceFingerprint(relativePath, stat) {
+  const canonical = JSON.stringify({
+    path: relativePath.normalize('NFC'), device: String(stat.dev), file: String(stat.ino),
+    size: String(stat.size), mtimeNs: String(stat.mtimeNs), ctimeNs: String(stat.ctimeNs),
+  });
+  return createHash('sha256').update(canonical).digest('hex');
+}
+
 /**
  * Scan a directory without retaining its full inventory. File and directory
  * records are delivered to callbacks as discovered. Only bounded samples and
  * counters are retained unless a caller explicitly stores streamed records.
  */
 export async function scanDirectory(rootDirectory, {
-  onProgress = () => {}, onFile = () => {}, onDirectory = () => {}, onProject = () => {}, signal,
+  onProgress = () => {}, onFile = () => {}, onDirectory = () => {}, onProject = () => {}, onUnsupported = () => {}, signal,
   openDirectory = opendir, lstatPath = lstat, inspectReparseBatch,
 } = {}) {
   const requestedRootStat = await lstatPath(rootDirectory);
   if (!requestedRootStat.isDirectory() || requestedRootStat.isSymbolicLink()) throw new Error('The scan root is not a regular directory or is a symbolic link/junction.');
   const root = await realpath(rootDirectory);
-  const rootStat = await lstatPath(root);
+  const rootStat = await lstatPath(root, { bigint: true });
   if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw new Error('The scan root is not a regular directory.');
+  const rootIdentity = {
+    device: String(rootStat.dev),
+    file: String(rootStat.ino),
+    mtimeNs: String(rootStat.mtimeNs),
+    ctimeNs: String(rootStat.ctimeNs),
+  };
 
   const summary = {
     files: 0,
@@ -140,7 +158,7 @@ export async function scanDirectory(rootDirectory, {
   }
   if (inspectReparseBatch === undefined) inspectReparseBatch = async (paths) => paths.map(() => 'regular');
 
-  const issue = (path, reason, kind = 'unsupported') => {
+  const issue = async (path, reason, kind = 'unsupported') => {
     summary.complete = false;
     summary.unsupportedEntries += 1;
     if (kind === 'inaccessible') summary.inaccessibleEntries += 1;
@@ -152,6 +170,7 @@ export async function scanDirectory(rootDirectory, {
     if (kind === 'changed') summary.changedEntries += 1;
     if (kind === 'changed-directory') summary.changedDirectories += 1;
     if (summary.unsupportedSamples.length < sampleLimit) summary.unsupportedSamples.push({ path, reason, kind });
+    await onUnsupported({ path, reason, kind });
   };
 
   async function walk(relativeDirectory, parentProjectRoot = null, parentProtectionReason = null) {
@@ -165,7 +184,7 @@ export async function scanDirectory(rootDirectory, {
       isProject = await detectProjectDirectory(absoluteDirectory, signal, onProgress, relativeDirectory, stats, openDirectory);
     } catch (error) {
       if (error.name === 'AbortError') throw error;
-      issue(relativeDirectory || '.', reportReason(error), error.code === 'EACCES' || error.code === 'EPERM' ? 'inaccessible' : 'unsupported');
+      await issue(relativeDirectory || '.', reportReason(error), error.code === 'EACCES' || error.code === 'EPERM' ? 'inaccessible' : 'unsupported');
       return;
     }
 
@@ -180,7 +199,17 @@ export async function scanDirectory(rootDirectory, {
       await onProject({ path: relativeDirectory || '.', id: relativeDirectory || '.' });
     }
     if (!isRoot) {
-      await onDirectory({ path: relativeDirectory, protected: Boolean(projectRoot || currentProtectionReason), projectRoot });
+      await onDirectory({
+        path: relativeDirectory,
+        protected: Boolean(projectRoot || currentProtectionReason),
+        ...(currentProtectionReason ? { protectionReason: currentProtectionReason } : {}),
+        projectRoot,
+        identity: { device: before.dev, file: before.ino },
+        sizeBytes: before.size,
+        mtimeNs: before.mtimeNs,
+        ctimeNs: before.ctimeNs,
+        sourceFingerprint: sourceFingerprint(relativeDirectory, { ...before, size: BigInt(before.size), dev: BigInt(before.dev), ino: BigInt(before.ino), mtimeNs: BigInt(before.mtimeNs), ctimeNs: BigInt(before.ctimeNs) }),
+      });
       if (projectRoot || currentProtectionReason) summary.protectedDirectories += 1;
     } else if (projectRoot) {
       // The selected root is a detected project, so all descendants belong to it.
@@ -190,7 +219,7 @@ export async function scanDirectory(rootDirectory, {
     try {
       handle = await openDirectory(absoluteDirectory);
     } catch (error) {
-      issue(relativeDirectory || '.', reportReason(error), error.code === 'EACCES' || error.code === 'EPERM' ? 'inaccessible' : 'unsupported');
+      await issue(relativeDirectory || '.', reportReason(error), error.code === 'EACCES' || error.code === 'EPERM' ? 'inaccessible' : 'unsupported');
       return;
     }
 
@@ -247,7 +276,7 @@ export async function scanDirectory(rootDirectory, {
 
       for (const item of inspected) {
         stats.entriesSeen += 1;
-        if (item.issue) issue(item.childPath, item.issue[0], item.issue[1]);
+        if (item.issue) await issue(item.childPath, item.issue[0], item.issue[1]);
         else if (item.stat.isDirectory()) {
           summary.directories += 1;
           await walk(item.childPath, projectRoot, currentProtectionReason);
@@ -259,8 +288,12 @@ export async function scanDirectory(rootDirectory, {
             name: item.entry.name,
             extension,
             size: Number(item.stat.size),
+            sizeBytes: String(item.stat.size),
             modifiedAt: new Date(Number(item.stat.mtimeNs / 1_000_000n)).toISOString(),
+            mtimeNs: String(item.stat.mtimeNs),
+            ctimeNs: String(item.stat.ctimeNs),
             identity: { device: String(item.stat.dev), file: String(item.stat.ino) },
+            sourceFingerprint: sourceFingerprint(item.childPath, item.stat),
             protected: Boolean(reason),
             ...(reason ? { protectionReason: reason } : {}),
             ...(projectRoot ? { projectRoot } : {}),
@@ -295,16 +328,16 @@ export async function scanDirectory(rootDirectory, {
 
     try {
       const after = await directorySnapshot(absoluteDirectory, lstatPath);
-      if (!sameDirectorySnapshot(before, after)) issue(relativeDirectory || '.', 'Directory changed during scan; inventory may be incomplete.', 'changed-directory');
+      if (!sameDirectorySnapshot(before, after)) await issue(relativeDirectory || '.', 'Directory changed during scan; inventory may be incomplete.', 'changed-directory');
     } catch (error) {
-      issue(relativeDirectory || '.', reportReason(error), error.code === 'EACCES' || error.code === 'EPERM' ? 'inaccessible' : 'changed-directory');
+      await issue(relativeDirectory || '.', reportReason(error), error.code === 'EACCES' || error.code === 'EPERM' ? 'inaccessible' : 'changed-directory');
     }
   }
 
   try {
     await walk('.');
     await onProgress({ phase: 'complete', entriesSeen: stats.entriesSeen, files: summary.files, directories: summary.directories, bytes: summary.bytes, final: true });
-    return { root, summary };
+    return { root, rootIdentity, summary };
   } finally {
     await windowsInspector?.close();
   }

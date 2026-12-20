@@ -18,6 +18,22 @@ const scanSummary = document.querySelector('#scan-summary');
 const scanProjects = document.querySelector('#scan-projects');
 const scanSamples = document.querySelector('#scan-samples');
 const scanSkipped = document.querySelector('#scan-skipped');
+const planButton = document.querySelector('#plan-button');
+const planScope = document.querySelector('#plan-scope');
+const planAiEnabled = document.querySelector('#plan-ai-enabled');
+const planPanel = document.querySelector('#plan-panel');
+const planTitle = document.querySelector('#plan-title');
+const planState = document.querySelector('#plan-state');
+const planStatus = document.querySelector('#plan-status');
+const planSummary = document.querySelector('#plan-summary');
+const planEntries = document.querySelector('#plan-entries');
+const planIssues = document.querySelector('#plan-issues');
+const planCancel = document.querySelector('#plan-cancel');
+const planRefresh = document.querySelector('#plan-refresh');
+const planResume = document.querySelector('#plan-resume');
+const planNextPage = document.querySelector('#plan-next-page');
+const planHistory = document.querySelector('#plan-history');
+const planHistoryRefresh = document.querySelector('#plan-history-refresh');
 const items = new Map();
 const undoForm = document.querySelector('#undo-form');
 const undoDirectoryInput = document.querySelector('#undo-directory');
@@ -32,6 +48,16 @@ const undoApplyButton = document.querySelector('#undo-apply-button');
 let undoJobId = null;
 let undoJobPhase = null;
 let undoSummary = null;
+let activePlan = null;
+let activePlanId = null;
+let planCursor = null;
+let planPageLoading = false;
+
+const planCategories = [
+  ['documents', 'Documents'], ['images', 'Images'], ['videos', 'Videos'], ['audio', 'Audio'],
+  ['spreadsheets', 'Spreadsheets'], ['presentations', 'Presentations'], ['code-projects', 'Code & Projects'],
+  ['archives', 'Archives'], ['installers', 'Installers'], ['other', 'Other'],
+];
 
 function setOllamaState(available, modelInstalled) {
   ollamaState.classList.toggle('ready', available && modelInstalled);
@@ -436,6 +462,180 @@ function showError(message) {
   runState.textContent = 'Needs attention';
   button.disabled = false;
 }
+
+let currentPlan = null;
+let currentPlanCursor = null;
+let currentPlanId = null;
+let currentPlanWorking = false;
+
+function planStateLabel(label, state = '') {
+  planState.textContent = label;
+  planState.className = `run-state ${state}`;
+}
+
+function renderCurrentPlan(plan) {
+  currentPlan = plan;
+  currentPlanId = plan.plan_id;
+  planPanel.hidden = false;
+  planTitle.textContent = `Plan v${plan.version}`;
+  const summary = plan.summary || {};
+  const counts = plan.counts || {};
+  planSummary.replaceChildren();
+  for (const [label, value] of [
+    ['Files', summary.files], ['Folders', summary.directories], ['Total size', formatBytes(summary.bytes)],
+    ['Proposed moves', counts.proposed_moves], ['Needs review', counts.review], ['Protected', counts.protected],
+    ['Unsupported / skipped', summary.unsupportedEntries], ['Conflicts', plan.unresolved_conflicts],
+  ]) {
+    const card = document.createElement('div');
+    card.className = 'undo-stat';
+    const name = document.createElement('span'); name.textContent = label;
+    const count = document.createElement('strong'); count.textContent = String(value ?? 0);
+    card.append(name, count); planSummary.append(card);
+  }
+  if (plan.digest) {
+    const digest = document.createElement('p'); digest.className = 'plan-digest';
+    digest.textContent = `Version ${plan.version} · SHA-256 ${plan.digest}`; planSummary.append(digest);
+  }
+  const labels = { preview_ready: ['Preview ready', 'complete'], needs_review: ['Review needed', 'partial'], stale: ['Stale', 'failed'], partial: ['Partial scan', 'partial'], interrupted: ['Interrupted', 'partial'], cancelled: ['Cancelled', 'partial'], failed: ['Failed', 'failed'] };
+  const [label, state] = labels[plan.status] || [plan.status, ''];
+  planStateLabel(label, state);
+  planStatus.textContent = plan.status === 'preview_ready'
+    ? 'Read-only plan. Revalidate before relying on it. No files or folders have been changed.'
+    : plan.status === 'needs_review'
+      ? 'Some entries require review or have conflicts. Nothing has been changed.'
+      : !plan.scan_complete
+        ? 'Inventory is incomplete and cannot be used as a ready plan.'
+        : plan.error_text || 'Plan needs attention.';
+  planRefresh.hidden = !['preview_ready', 'needs_review', 'stale'].includes(plan.status);
+  planResume.hidden = !['partial', 'failed', 'cancelled', 'interrupted'].includes(plan.status);
+  planCancel.hidden = !currentPlanWorking;
+  currentPlanCursor = null;
+  planEntries.replaceChildren();
+  planNextPage.hidden = true;
+  void loadPlanEntries(true);
+  void loadPlanIssues();
+}
+
+async function loadPlanEntries(reset = false) {
+  if (!currentPlan) return;
+  try {
+    const params = new URLSearchParams({ version: String(currentPlan.version), limit: '100' });
+    if (!reset && currentPlanCursor) params.set('afterPath', currentPlanCursor);
+    const response = await fetch(`/api/plans/${encodeURIComponent(currentPlan.plan_id)}/entries?${params}`);
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || 'Could not load plan entries.');
+    if (reset) planEntries.replaceChildren();
+    for (const entry of data.entries) {
+      const row = document.createElement('div'); row.className = 'plan-entry-row';
+      const path = document.createElement('strong'); path.textContent = entry.relative_path;
+      const target = document.createElement('span'); target.textContent = entry.destination_relative ? `→ ${entry.destination_relative}` : `${entry.category_id || 'Unclassified'} · ${entry.disposition}`;
+      const meta = document.createElement('small'); meta.textContent = `${entry.confidence} confidence${entry.protected ? ' · protected' : ''}${entry.review_reason ? ` · ${entry.review_reason}` : ''}`;
+      row.append(path, target, meta); planEntries.append(row);
+    }
+    currentPlanCursor = data.nextCursor;
+    planNextPage.hidden = !currentPlanCursor;
+  } catch (error) { planStatus.textContent = error.message; }
+}
+
+async function loadPlanIssues() {
+  if (!currentPlan) return;
+  const response = await fetch(`/api/plans/${encodeURIComponent(currentPlan.plan_id)}/issues?version=${currentPlan.version}`);
+  if (!response.ok) return;
+  const { issues } = await response.json();
+  planIssues.replaceChildren();
+  if (!issues.length) { planIssues.hidden = true; return; }
+  planIssues.hidden = false;
+  const heading = document.createElement('h3'); heading.textContent = 'Skipped or inaccessible items';
+  const list = document.createElement('ul');
+  for (const issue of issues.slice(0, 50)) { const item = document.createElement('li'); item.textContent = `${issue.path}: ${issue.reason}`; list.append(item); }
+  planIssues.append(heading, list);
+}
+
+async function refreshPlanHistory() {
+  planHistory.replaceChildren();
+  try {
+    const response = await fetch('/api/plans?limit=50');
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || 'Could not load history.');
+    if (!data.plans.length) { planHistory.textContent = 'No plans yet.'; return; }
+    for (const plan of data.plans) {
+      const row = document.createElement('button'); row.type = 'button'; row.className = 'plan-history-item';
+      row.textContent = `v${plan.active_version} · ${plan.status} · ${plan.scope_mode} · ${new Date(plan.updated_at).toLocaleString()}`;
+      row.addEventListener('click', async () => {
+        const detail = await fetch(`/api/plans/${encodeURIComponent(plan.plan_id)}`);
+        if (detail.ok) renderCurrentPlan((await detail.json()).plan);
+      });
+      planHistory.append(row);
+    }
+  } catch (error) { planHistory.textContent = error.message; }
+}
+
+async function readPlanStream(response) {
+  await consumeUndoEvents(response, (message) => {
+    if (message.type === 'plan-started') { currentPlanId = message.planId; planCancel.hidden = false; }
+    else if (message.type === 'progress') {
+      planStatus.textContent = message.message || (message.phase === 'inventory'
+        ? `Scanning ${message.files ?? 0} files and ${message.directories ?? 0} folders.`
+        : message.phase === 'deterministic-classification'
+          ? `Applying deterministic categories: ${message.processed ?? 0} of ${message.total ?? 0} files.`
+        : message.phase === 'classification'
+          ? `Classifying filenames: ${message.processed ?? 0} processed.`
+          : `Preparing read-only plan (${message.phase || 'working'}).`);
+    } else if (message.type === 'plan') {
+      renderCurrentPlan(message.plan); void refreshPlanHistory();
+    } else if (message.type === 'error') throw new Error(message.message);
+  });
+}
+
+planButton.addEventListener('click', async () => {
+  planPanel.hidden = false; planTitle.textContent = 'Preparing a read-only plan';
+  planStatus.textContent = 'Scanning file names and metadata. No files or folders will be changed.';
+  planStateLabel('Working'); planEntries.replaceChildren(); planSummary.replaceChildren();
+  currentPlanWorking = true; planButton.disabled = true; planCancel.hidden = false;
+  try {
+    await readPlanStream(await fetch('/api/plans', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ directory: directoryInput.value, scopeMode: planScope.value, aiEnabled: planAiEnabled.checked, modelName: modelInput.value.trim() }),
+    }));
+  } catch (error) { planTitle.textContent = 'Plan failed'; planStatus.textContent = `${error.message} No files were changed.`; planStateLabel('Failed', 'failed'); }
+  finally { currentPlanWorking = false; currentPlanId = null; planCancel.hidden = true; planButton.disabled = false; void refreshPlanHistory(); }
+});
+
+planCancel.addEventListener('click', async () => {
+  if (!currentPlanId) return;
+  planCancel.disabled = true;
+  try { await fetch(`/api/plans/${encodeURIComponent(currentPlanId)}/cancel`, { method: 'POST' }); planStatus.textContent = 'Cancellation requested. No files were changed.'; }
+  catch (error) { planStatus.textContent = error.message; }
+  finally { planCancel.disabled = false; }
+});
+
+planNextPage.addEventListener('click', () => { void loadPlanEntries(false); });
+planHistoryRefresh.addEventListener('click', () => { void refreshPlanHistory(); });
+planRefresh.addEventListener('click', async () => {
+  if (!currentPlan) return;
+  planRefresh.disabled = true; planStatus.textContent = 'Revalidating source files and proposed destinations; no files will change.';
+  currentPlanWorking = true; currentPlanId = currentPlan.plan_id; planCancel.hidden = false;
+  try {
+    await readPlanStream(await fetch(`/api/plans/${encodeURIComponent(currentPlan.plan_id)}/validate`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ version: currentPlan.version }),
+    }));
+    void refreshPlanHistory();
+  } catch (error) { planStatus.textContent = error.message; }
+  finally { currentPlanWorking = false; currentPlanId = null; planCancel.hidden = true; planRefresh.disabled = false; }
+});
+
+planResume.addEventListener('click', async () => {
+  if (!currentPlan) return;
+  currentPlanWorking = true; planResume.disabled = true;
+  try {
+    await readPlanStream(await fetch(`/api/plans/${encodeURIComponent(currentPlan.plan_id)}/resume`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ version: currentPlan.version }),
+    }));
+  } catch (error) { planStatus.textContent = error.message; }
+  finally { currentPlanWorking = false; currentPlanId = null; planCancel.hidden = true; planResume.disabled = false; }
+});
+
+void refreshPlanHistory();
 
 form.addEventListener('submit', async (event) => {
   event.preventDefault();

@@ -36,11 +36,31 @@
             <div class="model-field"><label for="model">Ollama model</label><input id="model" name="modelId" type="text" value="qwen2.5:3b" placeholder="qwen2.5:3b" autocomplete="off" required></div>
             <div class="key-state" id="ollama-state"><span class="state-dot"></span><span>Checking Ollama…</span></div>
           </div>
-          <div class="notice"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5 21 20H3z"/><path d="M12 9v5m0 3h.01"/></svg><p>The Ollama-powered organizer is paused until its preview-first, journaled workflow is ready.</p></div>
+          <div class="model-row plan-options">
+            <div class="model-field"><label for="plan-scope">Organization scope</label><select id="plan-scope"><option value="preserve">Preserve existing folders</option><option value="tree">Plan across selected folder</option></select></div>
+            <label class="checkbox-field"><input id="plan-ai-enabled" type="checkbox" checked><span>Use local Ollama for uncertain filenames</span></label>
+          </div>
+          <div class="notice"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5 21 20H3z"/><path d="M12 9v5m0 3h.01"/></svg><p>Planning is read-only. Organize execution remains disabled; no plan can move files.</p></div>
           <p class="organize-disabled-message" id="organize-disabled-message" role="status">Organize is temporarily disabled while the safe preview-and-approval workflow is being built. No files can be changed from this screen.</p>
           <button class="organize-button organize-disabled-button" type="submit" id="organize-button" disabled aria-describedby="organize-disabled-message"><span>Organize temporarily disabled</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6"/></svg></button>
           <button class="organize-button scan-button" type="button" id="scan-button"><span>Inspect folder (read-only)</span></button>
+          <button class="organize-button plan-button" type="button" id="plan-button"><span>Prepare read-only plan</span></button>
         </form>
+      </section>
+
+      <section class="activity-panel plan-panel" id="plan-panel" aria-live="polite" hidden>
+        <div class="activity-heading"><div><div class="eyebrow"><span class="eyebrow-line"></span> ORGANIZE PLAN</div><h2 id="plan-title">Preview only</h2></div><span id="plan-state" class="run-state">Ready</span></div>
+        <p class="status-message" id="plan-status">No files or folders will be changed while a plan is prepared or viewed.</p>
+        <div class="undo-summary" id="plan-summary"></div>
+        <div class="plan-controls"><button type="button" class="secondary-button" id="plan-cancel" hidden>Cancel scan</button><button type="button" class="secondary-button" id="plan-refresh" hidden>Revalidate plan</button><button type="button" class="secondary-button" id="plan-resume" hidden>Rescan incomplete plan</button></div>
+        <div class="conflict-preview" id="plan-issues" hidden></div>
+        <div class="plan-entries" id="plan-entries"></div>
+        <button type="button" class="secondary-button" id="plan-next-page" hidden>Load more entries</button>
+      </section>
+
+      <section class="activity-panel plan-history" id="plan-history-panel">
+        <div class="activity-heading"><div><div class="eyebrow"><span class="eyebrow-line"></span> HISTORY</div><h2>Planning history</h2></div><button type="button" class="secondary-button" id="plan-history-refresh">Refresh</button></div>
+        <div id="plan-history"></div>
       </section>
 
       <section class="activity-panel scan-panel" id="scan-panel" aria-live="polite" hidden>

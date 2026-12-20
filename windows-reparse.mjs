@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const inspectorScript = String.raw`
@@ -27,6 +28,7 @@ export function createWindowsReparseInspector({ timeoutMs = 10_000 } = {}) {
   const windowsRoot = process.env.SystemRoot || 'C:\\Windows';
   const executable = join(windowsRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   const child = spawn(executable, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', inspectorScript], {
+    cwd: tmpdir(),
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
   });

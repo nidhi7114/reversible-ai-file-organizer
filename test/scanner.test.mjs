@@ -115,6 +115,39 @@ test('scanner excludes entries identified as uncertain reparse points', async (c
   assert.ok(result.summary.unsupportedSamples.some(({ path, kind }) => path === 'uncertain.bin' && kind === 'reparse'));
 });
 
+test('scanner streams precise source fingerprints, root identity, and every unsupported record', async (context) => {
+  const { root, cleanup } = await fixture();
+  context.after(cleanup);
+  await mkdir(join(root, 'nested'));
+  await writeFile(join(root, 'nested', 'photo.jpg'), 'photo fixture');
+  await writeFile(join(root, 'uncertain.bin'), 'fixture');
+  const files = [];
+  const directories = [];
+  const issues = [];
+  const result = await scanDirectory(root, {
+    onFile: (record) => files.push(record),
+    onDirectory: (record) => directories.push(record),
+    onUnsupported: (record) => issues.push(record),
+    inspectReparseBatch: async (paths) => paths.map((path) => basename(path) === 'uncertain.bin' ? 'unknown' : 'regular'),
+  });
+  assert.match(result.rootIdentity.device, /^\d+$/);
+  assert.match(result.rootIdentity.file, /^\d+$/);
+  assert.match(result.rootIdentity.mtimeNs, /^\d+$/);
+  const file = files.find(({ path }) => path === 'nested/photo.jpg');
+  assert.equal(file.sizeBytes, String(Buffer.byteLength('photo fixture')));
+  assert.match(file.mtimeNs, /^\d+$/);
+  assert.match(file.ctimeNs, /^\d+$/);
+  const directory = directories.find(({ path }) => path === 'nested');
+  assert.match(directory.mtimeNs, /^\d+$/);
+  assert.match(directory.ctimeNs, /^\d+$/);
+  assert.deepEqual(issues, [{
+    path: 'uncertain.bin',
+    reason: 'Could not verify whether this Windows entry is a reparse point; not included in a future move plan.',
+    kind: 'unsupported',
+  }]);
+  assert.equal(result.summary.complete, false);
+});
+
 test('scanner streams inventory, reports progress, and measures a synthetic 63,000-file directory', async (context) => {
   const { root, cleanup } = await fixture();
   context.after(cleanup);
